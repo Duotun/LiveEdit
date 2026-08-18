@@ -1,0 +1,35 @@
+# Findings
+
+- Repository: `/home/duotunwang/dt/projects/LiveEdit` on `10.30.45.144`.
+- Existing user changes at task start: modified `.gitignore`; untracked `scripts/liveedit_env.sh` and `scripts/long_video_test.sh`. Preserve them.
+- Existing model and checkpoint are project-local; no new model download is planned.
+- Prior 24 GB inference required `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+- The server exposes GPU indices 0-3 only. GPUs 2 and 3 are idle 24 GB RTX 4090 cards; the suggested index 7 is invalid on this host. Default the service script to physical GPU 2 and allow override.
+- README long-video mode uses rolling attention; default API behavior must derive the required latent output-frame count from the uploaded video's decoded frame count rather than exposing a `num_frames` form field.
+- Initial shell audit did not find `ffmpeg`/`ffprobe` on PATH. Media duration enforcement requires installing these tools into the existing Conda environment or locating a bundled binary.
+- `inference-mm.py` constructs `CausalInferencePipeline`, loads the released generator state dict, converts the pipeline to bfloat16, and moves text encoder, generator, and VAE to one CUDA device. The API can reproduce this construction once without changing model sources.
+- V2V inference uses source pixel frame count `4 * num_output_frames - 3`; `num_output_frames` must be divisible by the configured three-frame causal block size. The API will derive the smallest valid multiple of three that covers the requested 16 fps timeline, uniformly sample the entire uploaded video, and post-remap the generated result to the exact input duration.
+- The existing dataset silently substitutes black frames on decode failure and samples only the prefix when a video is longer than required. The API must not reuse those behaviors: decode failure should be a 4xx and sampling should span the whole input.
+- `pipeline.inference(..., return_latents=True)` is unnecessary for the API. Using `return_latents=False` avoids retaining a second returned reference; the pipeline still performs real generation and VAE decoding.
+- `CausalInferencePipeline.inference` resets its persistent KV and cross-attention cache indices on subsequent calls, so one pipeline object can safely be reused when requests are serialized.
+- The `liveedit` environment does not currently contain FastAPI, Uvicorn, or python-multipart. `decord==0.6.0` and `av==13.1.0` are present.
+- `imageio-ffmpeg` provides an ffmpeg 7.0.2 binary but no ffprobe. Install a complete ffmpeg package in the same Conda environment for required probing and final H.264 validation.
+- Installed FastAPI 0.116.1, Uvicorn 0.35.0, python-multipart 0.0.20, and their compatible Starlette 0.47.3 into `liveedit` from `requirements-api.txt`.
+- Both classic Conda and libmamba spent excessive time resolving ffmpeg without installing packages. The owned solver processes were stopped explicitly and no other process was touched.
+- Installed the release amd64 static FFmpeg 7.0.2 distribution from `https://johnvansickle.com/ffmpeg/` into project-local `.cache/tools/ffmpeg/`; the published MD5 file verified successfully. Both `ffmpeg` and `ffprobe` are present.
+- A real synthetic media-contract test (24 fps source with AAC audio, differently timed 16 fps generated video) initially exposed that FFmpeg defaulted CFR output to 25 fps because output `-r` was omitted. Explicit `-r 16` fixed the root cause.
+- Passing media-contract evidence: input video duration 2.333333s; final H.264/yuv420p/AAC output duration 2.312500s at 16 fps; delta 0.020833s <= one-frame tolerance 0.062500s.
+- `scripts/test_liveedit_api_static.py` verifies the exact loading health payload, both required routes, and frame derivation for both standard (81 pixel frames) and long (477 pixel frames) examples without loading the model.
+- Windows sandbox access to the existing SSH private key is intermittent. Running SSH/SCP outside the restricted filesystem sandbox restores stable access; this changes no key or ACL.
+- Live startup evidence: `/health` returned exact `loading` while weights loaded and exact `ok` after about 169 seconds. One Uvicorn worker owns the model; steady GPU allocation on physical GPU 2 is about 14,248 MiB.
+- First real curl reached real LiveEdit inference (`Generation Time Total: 1.97s`) and then failed before raw MP4 creation. Root cause is torchvision 0.22.1 converting Python float fps through `np.round` to `numpy.float64`, which PyAV 13 rejects. The repository's original inference passes integer 16; the wrapper now matches it.
+- Visual inspection of corresponding middle frames confirms real editing: foreground red currants became deep black grapes while stems, strawberry background, and composition were preserved.
+- Final fresh curl: HTTP 200, 88,044-byte direct MP4 response, total 2.282046s, `X-Generation-Seconds: 1.813`, 9 frames, and input/output duration both 0.562500s.
+- Final ffprobe: input H.264/yuv420p 1280x720, 16 fps, 9 frames, 0.562500s; output H.264/yuv420p 832x480, 16 fps, 9 frames, 0.562500s. Duration delta is exactly 0.
+- Final health is `ok`, request temporary directory is empty, and one Uvicorn worker PID 625511 remains running on `0.0.0.0:8005`.
+- Workstation-to-server health request to `http://10.30.45.144:8005/health` returned HTTP 200 in 0.011540s.
+- A roughly 59-second browser request exposed a separate long-output failure after causal generation: the legacy VAE decode created a 4.22 GiB float32 pixel tensor and `torch.stack` attempted a second 4.22 GiB allocation with only 2.68 GiB free.
+- The API now requests undecoded causal latents and uses the VAE causal cache in bounded three-latent-frame chunks. Each chunk is converted immediately to CPU uint8 storage; non-API callers keep the legacy decoded-output default.
+- The existing `infer-local-ar-forcing-long.sh` reference case is `test_cases/long_test.mp4`: 29.812500 seconds, 120 latent frames, and 477 pixel frames.
+- The complete `:8040` browser proxy to `:8005` GPU path returned HTTP 200 for that case in 101.659 seconds, with `X-Generation-Seconds: 97.651`, 5,010,245 output bytes, 477 frames, and exact duration matching.
+- Post-request GPU 3 state was 16,900 MiB allocated and 0% utilization; request temporary files were cleaned and health remained `ok`.

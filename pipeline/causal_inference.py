@@ -7,6 +7,16 @@ from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
 from demo_utils.memory import gpu, get_cuda_free_memory_gb, DynamicSwapInstaller, move_model_to_device_with_memory_preservation
 
 
+def finalize_causal_output(vae, output: torch.Tensor, *, decode_output: bool = True, wo_scale: bool = False) -> torch.Tensor:
+    """Return latent output unchanged or decode it with the legacy pixel path."""
+    if not decode_output:
+        return output
+    video = vae.decode_to_pixel(output, use_cache=False)
+    if wo_scale:
+        return video.clamp(0, 1)
+    return (video * 0.5 + 0.5).clamp(0, 1)
+
+
 class CausalInferencePipeline(torch.nn.Module):
     def __init__(
             self,
@@ -306,7 +316,8 @@ class CausalInferencePipeline(torch.nn.Module):
         low_memory: bool = False,
         y = None,
         wo_scale=False,
-        return_generation_time: bool = False  # 🆕 是否返回生成时长
+        return_generation_time: bool = False,  # 🆕 是否返回生成时长
+        decode_output: bool = True,
     ) -> torch.Tensor:
         """
         Perform inference on the given noise and text prompts.
@@ -319,6 +330,7 @@ class CausalInferencePipeline(torch.nn.Module):
                 If num_input_frames is 1, perform image to video.
                 If num_input_frames is greater than 1, perform video extension.
             return_latents (bool): Whether to return the latents.
+            decode_output (bool): Decode latents to pixels before returning.
         Outputs:
             video (torch.Tensor): The generated video tensor of shape
                 (batch_size, num_output_frames, num_channels, height, width).
@@ -600,11 +612,12 @@ class CausalInferencePipeline(torch.nn.Module):
             vae_start.record()
 
         # Step 4: Decode the output
-        video = self.vae.decode_to_pixel(output, use_cache=False)
-        if wo_scale:
-            video = (video).clamp(0, 1)
-        else:
-            video = (video * 0.5 + 0.5).clamp(0, 1)
+        video = finalize_causal_output(
+            self.vae,
+            output,
+            decode_output=decode_output,
+            wo_scale=wo_scale,
+        )
 
         if profile:
             # End VAE timing and synchronize CUDA
